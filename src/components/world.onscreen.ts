@@ -403,15 +403,15 @@ class WorldOnscreen implements DiceWorld {
 
 	async handleAsleep(die: CachedDie){
 		die.asleep = true
+		const partnerAsleep = die.d10Instance?.asleep || die.dieParent?.asleep
 
 		if(die instanceof Dice) {
 			await Dice.getRollResult(die, this.#scene)
 		}
 
 		if(die.d10Instance || die.dieParent) {
-			// if one of the pair is asleep and the other isn't then it falls through without getting the roll result
-			// otherwise both dice in the d100 are asleep and ready to calc their roll result
-			if(die.d10Instance?.asleep || die.dieParent?.asleep) {
+			// the first die of the pair to fall asleep falls through, the second one reports the result of both
+			if(partnerAsleep) {
 				const d100 = die.dieParent ?? die
 				const d10 = die.d10Instance ?? die
 				if(d100.rawValue){

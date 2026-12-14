@@ -116,7 +116,7 @@ export interface DiceBoxConfig extends DiceBoxPhysicsOptions {
 	id: string
 	/** query selector of the element to add the canvas to - defaults to document.body */
 	container: string | null
-	/** URL path of the folder with the 'ammo' and 'themes' folders */
+	/** URL path of the folder with the 'themes' folder */
 	assetPath: string
 	origin: string
 	enableShadows: boolean

@@ -51,6 +51,7 @@
     "@babylonjs/materials": "9.39.0"
   },
   "devDependencies": {
+    "jolt-physics": "1.1.2",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"
   },

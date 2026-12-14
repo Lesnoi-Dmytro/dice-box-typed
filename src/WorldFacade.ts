@@ -1,3 +1,7 @@
+// no-inline keeps them as files next to the bundle, referenced through new URL(..., import.meta.url),
+// which the consuming app's bundler picks up and copies into its own build
+import joltLoaderUrl from 'jolt-physics/wasm?url&no-inline'
+import joltWasmUrl from 'jolt-physics/jolt-physics.wasm.wasm?url&no-inline'
 import physicsWorker from './components/physics.worker?worker&inline'
 import { createCanvas } from './components/world/canvas'
 import type { DiceWorld, DieData, PhysicsCommand, PhysicsEvent } from './components/world.types'
@@ -183,13 +187,18 @@ class DiceBox {
 	#loadPhysics(canvas: HTMLCanvasElement) {
 		this.#physics = new physicsWorker()
 		let onInitComplete = noop
-		this.#dicePhysicsPromise = new Promise(resolve => {
+		let onInitFailed: (error: Error) => void = noop
+		this.#dicePhysicsPromise = new Promise((resolve, reject) => {
 			onInitComplete = resolve
+			onInitFailed = reject
 		})
 		this.#physics.onmessage = (e: MessageEvent<PhysicsEvent>) => {
 			switch (e.data.action) {
 				case "init-complete":
 					onInitComplete()
+					break
+				case "init-failed":
+					onInitFailed(new Error(e.data.message))
 					break
 				case "collision":
 					this.onCollision(e.data.body0Id, e.data.body1Id, e.data.force)
@@ -200,7 +209,9 @@ class DiceBox {
 			action: "init",
 			width: canvas.clientWidth,
 			height: canvas.clientHeight,
-			options: this.config
+			options: this.config,
+			joltLoaderUrl,
+			joltWasmUrl,
 		})
 	}
 

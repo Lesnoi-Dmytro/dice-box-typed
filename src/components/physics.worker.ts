@@ -1,18 +1,14 @@
-import AmmoJS, { type Ammo as AmmoTypes } from "../ammo/ammo.wasm.es.js"
+import type JoltTypes from 'jolt-physics/wasm'
 import { lerp } from '../helpers'
 import type { DiceBoxConfig, DiceBoxPhysicsOptions } from '../types'
 import type { MeshData, PhysicsCommand, PhysicsDie, PhysicsEvent, PhysicsPortCommand, PhysicsPortEvent } from './world.types'
 
-// Firefox limitation: https://github.com/vitejs/vite/issues/4586
-
 type Vec3 = [number, number, number]
 
-interface PhysicsBody extends AmmoTypes.btRigidBody {
-	id: number | string
-}
-
-interface DieBody extends PhysicsBody {
+interface DieBody {
 	id: number
+	body: JoltTypes.Body
+	colliderKey: string
 	// ms left before a die that is still moving is forced to stop
 	timeout: number
 	mass: number
@@ -21,26 +17,44 @@ interface DieBody extends PhysicsBody {
 }
 
 interface Collider extends MeshData {
-	convexHull: AmmoTypes.btConvexHullShape
+	shape: JoltTypes.Shape
+	inertiaBoxSize: Vec3
 }
 
 type PhysicsConfig = DiceBoxConfig & Required<DiceBoxPhysicsOptions> & {
 	startPosition: Vec3
 }
 
-// there's probably a better place for these variables
+const LAYER_STATIC = 0
+const LAYER_MOVING = 1
+
+// same fixed step loop as Bullet's stepSimulation(delta, 2, 1 / 90), which the dice were tuned with:
+// time beyond MAX_SUB_STEPS steps is dropped, so the simulation slows down instead of skipping ahead on slow frames
+const FIXED_TIME_STEP = 1 / 90
+const MAX_SUB_STEPS = 2
+
+// Bullet's convex hull collision margin, used to compute inertia the way Bullet did
+const BULLET_MARGIN = 0.04
+
 let bodies: DieBody[] = []
 let sleepingBodies: DieBody[] = []
 const colliders: Record<string, Collider> = {}
-let physicsWorld: AmmoTypes.btDiscreteDynamicsWorld
-let Ammo: typeof AmmoTypes
+// collision events report these ids: the die id, or a string for the box walls
+const bodyIds = new Map<number, number | string>()
+let Jolt: typeof JoltTypes
+let jolt: JoltTypes.JoltInterface
+let physicsSystem: JoltTypes.PhysicsSystem
+let bodyInterface: JoltTypes.BodyInterface
+// reused for every call that takes a vector, so nothing is allocated per frame
+let tmpVec3: JoltTypes.Vec3
+let tmpRVec3: JoltTypes.RVec3
+let tmpQuat: JoltTypes.Quat
 let worldWorkerPort: MessagePort
-let tmpBtTrans: AmmoTypes.btTransform
-let sharedVector3: AmmoTypes.btVector3
 let width = 150
 let height = 150
 let aspect = 1
 let stopLoop = false
+let localTime = 0
 
 const defaultOptions: Required<DiceBoxPhysicsOptions> = {
 	size: 9.5,
@@ -60,7 +74,6 @@ const defaultOptions: Required<DiceBoxPhysicsOptions> = {
 // set by init, which is always the first message
 let config: PhysicsConfig
 
-let emptyVector: AmmoTypes.btVector3
 let diceBufferView: Float32Array<ArrayBuffer>
 
 const post = (message: PhysicsEvent) => self.postMessage(message)
@@ -69,11 +82,10 @@ const postToWorld = (message: PhysicsPortEvent, transfer: Transferable[] = []) =
 self.onmessage = (e: MessageEvent<PhysicsCommand>) => {
 	switch (e.data.action) {
 		case "init":
-			init(e.data).then(()=>{
-				post({
-					action:"init-complete"
-				})
-			})
+			init(e.data).then(
+				() => post({ action: "init-complete" }),
+				(error: Error) => post({ action: "init-failed", message: error.message }),
+			)
 			break
 		case "clearDice":
 			clearDice()
@@ -164,11 +176,16 @@ const computeStartingHeight = (height = defaultOptions.startingHeight) => {
 	return height < 1 ? 1 : height
 }
 
+// The config values keep the meaning they had with Bullet, so existing settings behave the same:
+// - Bullet multiplies the friction and restitution of two touching bodies, Jolt combines them with sqrt(f1 * f2)
+//   and max(r1, r2). Every body uses the same values, so squaring them gives Bullet's combined result.
+// - Bullet damps velocity by (1 - damping) ^ dt, Jolt by 1 - damping * dt, which matches for -ln(1 - damping).
+const toJoltFriction = (friction: number) => friction * friction
+const toJoltRestitution = (restitution: number) => restitution * restitution
+const toJoltDamping = (damping: number) => -Math.log(1 - Math.min(Math.max(damping, 0), .999))
 
 
-// runs when the worker loads to set up the Ammo physics world and load our colliders
-// loaded colliders will be cached and added to the world in a later post message
-const init = async (data: { width: number, height: number, options: DiceBoxConfig }) => {
+const init = async (data: Extract<PhysicsCommand, { action: 'init' }>) => {
 	width = data.width
 	height = data.height
 	aspect = width / height
@@ -180,22 +197,23 @@ const init = async (data: { width: number, height: number, options: DiceBoxConfi
 	config.throwForce = computeThrowForce(config.throwForce,config.mass,config.scale)
 	config.startingHeight = computeStartingHeight(config.startingHeight)
 
-	Ammo = await new AmmoJS({
-		locateFile: () => `${config.origin + config.assetPath}ammo/ammo.wasm.wasm`
+	const { default: initJolt }: { default: typeof JoltTypes } = await import(/* @vite-ignore */ data.joltLoaderUrl).catch((error: Error) => {
+		throw new Error(`Unable to load the physics engine from '${data.joltLoaderUrl}': ${error.message}`)
 	})
+	// the app's bundler renames the .wasm, so the loader can't find it by its default name next to itself
+	Jolt = await initJolt({ locateFile: () => data.joltWasmUrl })
 
-	tmpBtTrans = new Ammo.btTransform()
-	sharedVector3 = new Ammo.btVector3(0, 0, 0)
-	emptyVector = setVector3(0,0,0)
+	tmpVec3 = new Jolt.Vec3(0, 0, 0)
+	tmpRVec3 = new Jolt.RVec3(0, 0, 0)
+	tmpQuat = new Jolt.Quat(0, 0, 0, 1)
 
+	setupPhysicsWorld()
 	setStartPosition()
-
-	physicsWorld = setupPhysicsWorld()
-
 	addBoxToWorld(config.size, config.startingHeight + 10)
 }
 
 const updateConfig = (options: DiceBoxConfig) => {
+	const prevScale = config.scale
 	config = {...config, ...options}
 	if(options.mass){
 		config.mass = computeMass(config.mass)
@@ -214,12 +232,25 @@ const updateConfig = (options: DiceBoxConfig) => {
 		config.startingHeight = computeStartingHeight(config.startingHeight)
 	}
 
-	removeBoxFromWorld()
 	addBoxToWorld(config.size, config.startingHeight + 10)
-	physicsWorld.setGravity(setVector3(0, -9.81 * config.gravity, 0))
-	Object.values(colliders).map((collider) => {
-		collider.convexHull.setLocalScaling(setVector3(collider.scaling[0] * config.scale, collider.scaling[1] * config.scale, collider.scaling[2] * config.scale))
-	})
+	physicsSystem.SetGravity(setVec3(0, -9.81 * config.gravity, 0))
+	if (config.scale !== prevScale) {
+		rescaleColliders()
+	}
+}
+
+// shapes can't be rescaled in place, so the hulls are rebuilt and swapped into the dice that use them
+const rescaleColliders = () => {
+	const oldShapes = new Map<Collider, JoltTypes.Shape>()
+	// the d100 collider can be the same object as the d10 one
+	for (const collider of new Set(Object.values(colliders))) {
+		oldShapes.set(collider, collider.shape)
+		Object.assign(collider, createConvexHull(collider))
+	}
+	for (const die of [...bodies, ...sleepingBodies]) {
+		bodyInterface.SetShape(die.body.GetID(), colliders[die.colliderKey].shape, false, Jolt.EActivation_DontActivate)
+	}
+	oldShapes.forEach(shape => shape.Release())
 }
 
 // turn our model data into convex hull items for the physics world
@@ -228,7 +259,7 @@ const loadModels = ({colliders: modelData, meshName}: { colliders: MeshData[], m
 	let has_d10 = false
 
 	modelData.forEach((model) => {
-		colliders[meshName + '_' + model.name] = {...model, convexHull: createConvexHull(model)}
+		colliders[meshName + '_' + model.name] = {...model, ...createConvexHull(model)}
 		if (!has_d10) {
 			has_d10 = model.id === "d10_collider"
 		}
@@ -241,9 +272,20 @@ const loadModels = ({colliders: modelData, meshName}: { colliders: MeshData[], m
 	}
 }
 
-const setVector3 = (x: number, y: number, z: number) => {
-	sharedVector3.setValue(x,y,z)
-	return sharedVector3
+const setVec3 = (x: number, y: number, z: number) => {
+	tmpVec3.Set(x, y, z)
+	return tmpVec3
+}
+
+const setRVec3 = (x: number, y: number, z: number) => {
+	tmpRVec3.Set(x, y, z)
+	return tmpRVec3
+}
+
+const setQuat = (x: number, y: number, z: number, w: number) => {
+	const length = Math.hypot(x, y, z, w) || 1
+	tmpQuat.Set(x / length, y / length, z / length, w / length)
+	return tmpQuat
 }
 
 const setStartPosition = () => {
@@ -269,88 +311,82 @@ const setStartPosition = () => {
 }
 
 const createConvexHull = (mesh: MeshData) => {
-	const convexMesh = new Ammo.btConvexHullShape()
+	const settings = new Jolt.ConvexHullShapeSettings()
+	const [sx, sy, sz] = mesh.scaling.map(s => s * config.scale)
+	const min: Vec3 = [Infinity, Infinity, Infinity]
+	const max: Vec3 = [-Infinity, -Infinity, -Infinity]
 
-	let count = mesh.positions.length
-
-	for (let i = 0; i < count; i+=3) {
-		let v = setVector3(mesh.positions[i], mesh.positions[i+1], mesh.positions[i+2])
-		convexMesh.addPoint(v, true)
+	for (let i = 0; i < mesh.positions.length; i+=3) {
+		const point: Vec3 = [mesh.positions[i] * sx, mesh.positions[i+1] * sy, mesh.positions[i+2] * sz]
+		settings.mPoints.push_back(setVec3(...point))
+		point.forEach((v, axis) => {
+			min[axis] = Math.min(min[axis], v)
+			max[axis] = Math.max(max[axis], v)
+		})
 	}
 
-	convexMesh.setLocalScaling(setVector3(mesh.scaling[0] * config.scale, mesh.scaling[1] * config.scale, mesh.scaling[2] * config.scale))
+	const shape = settings.Create().Get()
+	// keep the shape after its settings are destroyed - dice bodies add their own references
+	shape.AddRef()
+	Jolt.destroy(settings)
 
-	return convexMesh
+	// Bullet estimated the inertia of a hull as a box around it, with the collision margin added twice
+	// (its bounds include the margin and the estimate adds it again). Keeping that keeps the dice spinning the same.
+	const inertiaBoxSize = min.map((v, axis) => max[axis] - v + 4 * BULLET_MARGIN) as Vec3
+
+	return { shape, inertiaBoxSize }
 }
 
 interface RigidBodyParams {
-	mass?: number
-	collisionFlags?: number
-	pos?: Vec3
+	mass: number
+	inertiaBoxSize: Vec3
+	pos: Vec3
 	quat?: [number, number, number, number]
-	friction?: number
-	restitution?: number
 }
 
-const createRigidBody = (collisionShape: AmmoTypes.btCollisionShape, params: RigidBodyParams) => {
-	const {
-		mass = .1,
-		collisionFlags = 0,
-		pos = [0,0,0],
-		quat = [
-			lerp(-1.5, 1.5, Math.random()),
-			lerp(-1.5, 1.5, Math.random()),
-			lerp(-1.5, 1.5, Math.random()),
-			-1
-		],
-		friction = config.friction,
-		restitution = config.restitution
-	} = params
+const createRigidBody = (shape: JoltTypes.Shape, { mass, inertiaBoxSize, pos, quat }: RigidBodyParams) => {
+	const [qx, qy, qz, qw] = quat ?? [
+		lerp(-1.5, 1.5, Math.random()),
+		lerp(-1.5, 1.5, Math.random()),
+		lerp(-1.5, 1.5, Math.random()),
+		-1
+	]
 
-	// apply position and rotation
-	const transform = new Ammo.btTransform()
-	transform.setIdentity()
-	transform.setOrigin(setVector3(pos[0], pos[1], pos[2]))
-	transform.setRotation(
-		new Ammo.btQuaternion(quat[0], quat[1], quat[2], quat[3])
-	)
+	const settings = new Jolt.BodyCreationSettings(shape, setRVec3(...pos), setQuat(qx, qy, qz, qw), Jolt.EMotionType_Dynamic, LAYER_MOVING)
+	settings.mFriction = toJoltFriction(config.friction)
+	settings.mRestitution = toJoltRestitution(config.restitution)
+	settings.mLinearDamping = toJoltDamping(config.linearDamping)
+	settings.mAngularDamping = toJoltDamping(config.angularDamping)
+	settings.mAllowSleeping = false
+	settings.mOverrideMassProperties = Jolt.EOverrideMassProperties_MassAndInertiaProvided
+	settings.mMassPropertiesOverride.SetMassAndInertiaOfSolidBox(setVec3(...inertiaBoxSize), 1)
+	settings.mMassPropertiesOverride.ScaleToMass(mass)
 
-	// create the rigid body
-	const motionState = new Ammo.btDefaultMotionState(transform)
-	const localInertia = setVector3(0, 0, 0)
-	if (mass > 0) collisionShape.calculateLocalInertia(mass, localInertia)
-	const rbInfo = new Ammo.btRigidBodyConstructionInfo(
-		mass,
-		motionState,
-		collisionShape,
-		localInertia
-	)
-	const rigidBody = new Ammo.btRigidBody(rbInfo)
+	const body = bodyInterface.CreateBody(settings)
+	Jolt.destroy(settings)
+	bodyInterface.AddBody(body.GetID(), Jolt.EActivation_Activate)
+	return body
+}
 
-	// rigid body properties
-	if (mass > 0) rigidBody.setActivationState(4) // Disable deactivation
-	rigidBody.setCollisionFlags(collisionFlags)
-	rigidBody.setFriction(friction)
-	rigidBody.setRestitution(restitution)
-	rigidBody.setDamping(config.linearDamping, config.angularDamping)
-
-	return rigidBody
+const destroyBody = (body: JoltTypes.Body) => {
+	const id = body.GetID()
+	bodyIds.delete(id.GetIndexAndSequenceNumber())
+	bodyInterface.RemoveBody(id)
+	bodyInterface.DestroyBody(id)
 }
 
 // cache for box parts so it can be removed after a new one has been made
-let boxParts: PhysicsBody[] = []
+let boxParts: JoltTypes.Body[] = []
 
 const addBoxPart = (id: string, origin: Vec3, halfExtents: Vec3) => {
-	const transform = new Ammo.btTransform()
-	transform.setIdentity()
-	transform.setOrigin(setVector3(...origin))
-	const shape = new Ammo.btBoxShape(setVector3(...halfExtents))
-	const motionState = new Ammo.btDefaultMotionState(transform)
-	const info = new Ammo.btRigidBodyConstructionInfo(0, motionState, shape, setVector3(0, 0, 0))
-	const body = Object.assign(new Ammo.btRigidBody(info), { id })
-	body.setFriction(config.friction)
-	body.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(body)
+	const shape = new Jolt.BoxShape(setVec3(...halfExtents))
+	const settings = new Jolt.BodyCreationSettings(shape, setRVec3(...origin), setQuat(0, 0, 0, 1), Jolt.EMotionType_Static, LAYER_STATIC)
+	settings.mFriction = toJoltFriction(config.friction)
+	settings.mRestitution = toJoltRestitution(config.restitution)
+	const body = bodyInterface.CreateBody(settings)
+	Jolt.destroy(settings)
+	bodyInterface.AddBody(body.GetID(), Jolt.EActivation_DontActivate)
+	bodyIds.set(body.GetID().GetIndexAndSequenceNumber(), id)
 	return body
 }
 
@@ -364,44 +400,42 @@ const addBoxToWorld = (size: number, height: number) => {
 		addBoxPart('box_wall_west', [(size * aspect / 2) + .5, 0, 0], [1, height, size]),
 	]
 
-	if(boxParts.length){
-		removeBoxFromWorld()
-	}
+	boxParts.forEach(destroyBody)
 	boxParts = tempParts
-}
-
-const removeBoxFromWorld = () => {
-	boxParts.forEach(part => physicsWorld.removeRigidBody(part))
 }
 
 const addDie = ({ sides, id, meshName, pos, quat, value }: PhysicsDie) => {
 	const dieType = Number.isInteger(sides) ? `d${sides}` : sides
-	const comboKey = `${meshName}_${dieType}_collider`
-	const colliderMass = colliders[comboKey]?.physicsMass || .1
+	const colliderKey = `${meshName}_${dieType}_collider`
+	const collider = colliders[colliderKey]
+	const colliderMass = collider?.physicsMass || .1
 	const mass = colliderMass * config.mass * config.scale // feature? mass should go up with scale, but it throws off the throwForce and spinForce scaling
 	// TODO: incorporate colliders physicsFriction and physicsRestitution settings
 
-	const body = createRigidBody(colliders[comboKey].convexHull, {
+	const body = createRigidBody(collider.shape, {
 		mass,
+		inertiaBoxSize: collider.inertiaBoxSize,
 		pos: !pos ? config.startPosition : [pos.x, pos.y, pos.z],
 		quat: !quat ? undefined : [quat.x, quat.y, quat.z, quat.w],
 	})
-	const newDie: DieBody = Object.assign(body, {
+	bodyIds.set(body.GetID().GetIndexAndSequenceNumber(), id)
+
+	const newDie: DieBody = {
 		id,
+		body,
+		colliderKey,
 		timeout: pos && quat ? 50 : config.settleTimeout,
 		mass,
 		value,
-	})
-
-	physicsWorld.addRigidBody(newDie)
+	}
 	bodies.push(newDie)
 
 	return newDie
 }
 
-const rollDie = (die: DieBody) => {
+const rollDie = ({ body, mass }: DieBody) => {
 	// lerp picks a random number between two values
-	die.setLinearVelocity(setVector3(
+	body.SetLinearVelocity(setVec3(
 		lerp(-config.startPosition[0] * .5, -config.startPosition[0] * config.throwForce, Math.random()),
 		lerp(-config.startPosition[1], -config.startPosition[1] * 2, Math.random()), // limit the y force to 2
 		lerp(-config.startPosition[2] * .5, -config.startPosition[2] * config.throwForce, Math.random()),
@@ -409,24 +443,26 @@ const rollDie = (die: DieBody) => {
 
 	const flippy = Math.random() > .5 ? 1 : -1 // random positive or negative number
 	const spinny = lerp(config.spinForce * .5, config.spinForce, Math.random())
-	const force = new Ammo.btVector3(
-		spinny * flippy,
-		spinny * -flippy, // flip the flippy to avoid gimble lock
-		spinny * flippy
-	)
 
 	// attempting to create an envelope for the force influence based on scale and mass
 	// linear scale was no good - this creates a nice power curve
-	const scale = Math.abs(config.scale - 1) + config.scale * config.scale * (die.mass/config.mass) * .75
+	const scale = Math.abs(config.scale - 1) + config.scale * config.scale * (mass/config.mass) * .75
 
-	die.applyImpulse(force, setVector3(scale, scale, scale))
+	// the impulse is applied at an offset from the center of mass, which makes the die spin
+	const center = body.GetCenterOfMassPosition()
+	const point = setRVec3(center.GetX() + scale, center.GetY() + scale, center.GetZ() + scale)
+	body.AddImpulse(setVec3(
+		spinny * flippy,
+		spinny * -flippy, // flip the flippy to avoid gimble lock
+		spinny * flippy
+	), point)
 }
 
 const removeDie = (id: number) => {
 	sleepingBodies = sleepingBodies.filter((die) => {
 		let match = die.id === id
 		if(match){
-			physicsWorld.removeRigidBody(die)
+			destroyBody(die.body)
 		}
 		return !match
 	})
@@ -437,119 +473,123 @@ const clearDice = () => {
 		diceBufferView.fill(0)
 	}
 	stopLoop = true
-	bodies.forEach(body => physicsWorld.removeRigidBody(body))
-	sleepingBodies.forEach(body => physicsWorld.removeRigidBody(body))
+	bodies.forEach(die => destroyBody(die.body))
+	sleepingBodies.forEach(die => destroyBody(die.body))
 	bodies = []
 	sleepingBodies = []
 }
 
+// collisions found during the current update, reported once it's done
+const collisions = new Map<string, PhysicsEvent & { action: 'collision' }>()
+
+// Reports how hard two bodies hit: the relative velocity along the contact normal, once per contact point.
+// Called during the physics step, when the velocities are still the ones from before the bodies collided.
+const recordCollision = (body1Pointer: number, body2Pointer: number, manifoldPointer: number) => {
+	const manifold = Jolt.wrapPointer(manifoldPointer, Jolt.ContactManifold)
+	if (manifold.mPenetrationDepth <= 0) {
+		return
+	}
+	const body1 = Jolt.wrapPointer(body1Pointer, Jolt.Body)
+	const body2 = Jolt.wrapPointer(body2Pointer, Jolt.Body)
+	// returned vectors are temporary - read them before the next call
+	const v1 = body1.GetLinearVelocity()
+	const v1x = v1.GetX(), v1y = v1.GetY(), v1z = v1.GetZ()
+	const v2 = body2.GetLinearVelocity()
+	const normal = manifold.mWorldSpaceNormal
+	const relativeSpeed = normal.GetX() * (v1x - v2.GetX()) + normal.GetY() * (v1y - v2.GetY()) + normal.GetZ() * (v1z - v2.GetZ())
+	const force = Math.abs(relativeSpeed) * manifold.mRelativeContactPointsOn1.size()
+
+	const body0Id = bodyIds.get(body1.GetID().GetIndexAndSequenceNumber()) ?? -1
+	const body1Id = bodyIds.get(body2.GetID().GetIndexAndSequenceNumber()) ?? -1
+	collisions.set(`${body0Id}|${body1Id}`, { action: 'collision', body0Id, body1Id, force })
+}
 
 const setupPhysicsWorld = () => {
-	const collisionConfiguration = new Ammo.btDefaultCollisionConfiguration()
-	const broadphase = new Ammo.btDbvtBroadphase()
-	const solver = new Ammo.btSequentialImpulseConstraintSolver()
-	const dispatcher = new Ammo.btCollisionDispatcher(collisionConfiguration)
-	const World = new Ammo.btDiscreteDynamicsWorld(
-		dispatcher,
-		broadphase,
-		solver,
-		collisionConfiguration
-	)
-	World.setGravity(setVector3(0, -9.81 * config.gravity, 0))
+	const settings = new Jolt.JoltSettings()
+	// moving dice collide with everything, the box and the dice that stopped don't collide with each other
+	const objectFilter = new Jolt.ObjectLayerPairFilterTable(2)
+	objectFilter.EnableCollision(LAYER_STATIC, LAYER_MOVING)
+	objectFilter.EnableCollision(LAYER_MOVING, LAYER_MOVING)
+	const broadPhaseLayers = new Jolt.BroadPhaseLayerInterfaceTable(2, 2)
+	broadPhaseLayers.MapObjectToBroadPhaseLayer(LAYER_STATIC, new Jolt.BroadPhaseLayer(LAYER_STATIC))
+	broadPhaseLayers.MapObjectToBroadPhaseLayer(LAYER_MOVING, new Jolt.BroadPhaseLayer(LAYER_MOVING))
+	settings.mObjectLayerPairFilter = objectFilter
+	settings.mBroadPhaseLayerInterface = broadPhaseLayers
+	settings.mObjectVsBroadPhaseLayerFilter = new Jolt.ObjectVsBroadPhaseLayerFilterTable(broadPhaseLayers, 2, objectFilter, 2)
 
-	return World
+	jolt = new Jolt.JoltInterface(settings)
+	Jolt.destroy(settings)
+	physicsSystem = jolt.GetPhysicsSystem()
+	bodyInterface = physicsSystem.GetBodyInterface()
+	physicsSystem.SetGravity(setVec3(0, -9.81 * config.gravity, 0))
+
+	const contactListener = new Jolt.ContactListenerJS()
+	contactListener.OnContactValidate = () => Jolt.ValidateResult_AcceptAllContactsForThisBodyPair
+	contactListener.OnContactAdded = recordCollision
+	contactListener.OnContactPersisted = recordCollision
+	contactListener.OnContactRemoved = () => {}
+	physicsSystem.SetContactListener(contactListener)
+}
+
+const stepSimulation = (deltaTime: number) => {
+	localTime += deltaTime
+	const steps = Math.floor(localTime / FIXED_TIME_STEP)
+	localTime -= steps * FIXED_TIME_STEP
+	for (let i = 0; i < Math.min(steps, MAX_SUB_STEPS); i++) {
+		jolt.Step(FIXED_TIME_STEP, 1)
+	}
+}
+
+// a die that stopped moving becomes static: it no longer moves, but other dice still collide with it
+const freezeDie = ({ body }: DieBody) => {
+	const id = body.GetID()
+	bodyInterface.SetLinearVelocity(id, setVec3(0, 0, 0))
+	bodyInterface.SetAngularVelocity(id, setVec3(0, 0, 0))
+	bodyInterface.SetMotionType(id, Jolt.EMotionType_Static, Jolt.EActivation_DontActivate)
+	bodyInterface.SetObjectLayer(id, LAYER_STATIC)
 }
 
 const update = (delta: number) => {
-	// step world
-	const deltaTime = delta / 1000
-
-	physicsWorld.stepSimulation(deltaTime, 2, 1 / 90) // higher number = slow motion
+	stepSimulation(delta / 1000)
 
 	diceBufferView[0] = bodies.length
 
-	// Detect collisions
-	const numManifolds = physicsWorld.getDispatcher().getNumManifolds();
-	for (let i = 0; i < numManifolds; i++) {
-		const contactManifold = physicsWorld.getDispatcher().getManifoldByIndexInternal(i);
-		const body0 = Ammo.castObject(contactManifold.getBody0(), Ammo.btRigidBody) as PhysicsBody;
-		const body1 = Ammo.castObject(contactManifold.getBody1(), Ammo.btRigidBody) as PhysicsBody;
-
-		let totalForce = 0;
-
-		// Calculate collision force
-		const numContacts = contactManifold.getNumContacts();
-		for (let j = 0; j < numContacts; j++) {
-			const contactPoint = contactManifold.getContactPoint(j);
-
-			// Check if the contact point indicates collision (penetration depth)
-			if (contactPoint.getDistance() < 0) {
-				// Relative velocity of the two bodies at the contact point
-				const normal = contactPoint.get_m_normalWorldOnB();
-
-				const velocity0 = body0.getLinearVelocity();
-				const velocity1 = body1.getLinearVelocity();
-
-				const relativeVelocity = new Ammo.btVector3();
-				relativeVelocity.setValue(
-					velocity0.x() - velocity1.x(),
-					velocity0.y() - velocity1.y(),
-					velocity0.z() - velocity1.z()
-				);
-
-				// Calculate the force (F = m * a) based on velocity and collision normal
-				const collisionForce = normal.dot(relativeVelocity);
-				totalForce += Math.abs(collisionForce);
-			}
+	collisions.forEach(collision => {
+		if (collision.force > 0) {
+			post(collision)
 		}
-
-		if (totalForce > 0) {
-			post({
-				action: "collision",
-				body0Id: body0.id,
-				body1Id: body1.id,
-				force: totalForce
-			});
-		}
-	}
+	})
+	collisions.clear()
 
 	// looping backwards since bodies are removed as they are put to sleep
 	for (let i = bodies.length - 1; i >= 0; i--) {
-		const rb = bodies[i]
-		const speed = rb.getLinearVelocity().length()
-		const tilt = rb.getAngularVelocity().length()
+		const die = bodies[i]
+		const speed = die.body.GetLinearVelocity().Length()
+		const tilt = die.body.GetAngularVelocity().Length()
 
-		if(speed < .01 && tilt < .005 || rb.timeout < 0) {
+		if(speed < .01 && tilt < .005 || die.timeout < 0) {
 			// flag the second param for this body so it can be processed in World, first param will be the roll.id
-			diceBufferView[(i*8) + 1] = rb.id
+			diceBufferView[(i*8) + 1] = die.id
 			diceBufferView[(i*8) + 2] = -1
-			rb.asleep = true
-			rb.setMassProps(0)
-			rb.forceActivationState(3)
-			// zero out anything left
-			rb.setLinearVelocity(emptyVector)
-			rb.setAngularVelocity(emptyVector)
+			die.asleep = true
+			freezeDie(die)
 			sleepingBodies.push(bodies.splice(i,1)[0])
 			continue
 		}
 		// tick down the movement timeout on this die
-		rb.timeout -= delta
-		const ms = rb.getMotionState()
-		if (ms) {
-			ms.getWorldTransform(tmpBtTrans)
-			let p = tmpBtTrans.getOrigin()
-			let q = tmpBtTrans.getRotation()
-			let j = i*8 + 1
+		die.timeout -= delta
 
-			diceBufferView[j] = rb.id
-			diceBufferView[j+1] = p.x()
-			diceBufferView[j+2] = p.y()
-			diceBufferView[j+3] = p.z()
-			diceBufferView[j+4] = q.x()
-			diceBufferView[j+5] = q.y()
-			diceBufferView[j+6] = q.z()
-			diceBufferView[j+7] = q.w()
-		}
+		const p = die.body.GetPosition()
+		let j = i*8 + 1
+		diceBufferView[j] = die.id
+		diceBufferView[j+1] = p.GetX()
+		diceBufferView[j+2] = p.GetY()
+		diceBufferView[j+3] = p.GetZ()
+		const q = die.body.GetRotation()
+		diceBufferView[j+4] = q.GetX()
+		diceBufferView[j+5] = q.GetY()
+		diceBufferView[j+6] = q.GetZ()
+		diceBufferView[j+7] = q.GetW()
 	}
 }
 
