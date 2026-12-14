@@ -1,31 +1,25 @@
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial'
 import { Texture } from '@babylonjs/core/Materials/Textures/texture'
 import { CustomMaterial } from '@babylonjs/materials/custom/customMaterial';
-import { SerializationHelper } from '@babylonjs/core/Misc/decorators'
+import { SerializationHelper } from '@babylonjs/core/Misc/decorators.serialization'
 import { deepCopy } from '../helpers'
 
 // this is a monkey patch for cloning CustomMaterial in BabylonJS
-CustomMaterial.prototype.clone = function (name)  {
-  const th = this
-  const result = SerializationHelper.Clone(() => new CustomMaterial(name, this.getScene()), this)
+// CustomMaterial doesn't override clone(), so StandardMaterial.clone() would return a plain StandardMaterial
+// without the custom shader code. This mirrors StandardMaterial.clone() but keeps the CustomMaterial type.
+CustomMaterial.prototype.clone = function (name, cloneTexturesOnlyOnce = true, rootUrl = '') {
+  const result = SerializationHelper.Clone(() => new CustomMaterial(name, this.getScene()), this, { cloneTexturesOnlyOnce })
 
   result.name = name
-  result.id = name  
-  result.CustomParts.Fragment_Begin = th.CustomParts.Fragment_Begin
-  result.CustomParts.Fragment_Definitions = th.CustomParts.Fragment_Definitions
-  result.CustomParts.Fragment_MainBegin = th.CustomParts.Fragment_MainBegin
-  result.CustomParts.Fragment_Custom_Diffuse = th.CustomParts.Fragment_Custom_Diffuse
-  result.CustomParts.Fragment_Before_Lights = th.CustomParts.Fragment_Before_Lights
-  result.CustomParts.Fragment_Before_Fog = th.CustomParts.Fragment_Before_Fog
-  result.CustomParts.Fragment_Custom_Alpha = th.CustomParts.Fragment_Custom_Alpha
-  result.CustomParts.Fragment_Before_FragColor = th.CustomParts.Fragment_Before_FragColor
-  result.CustomParts.Vertex_Begin = th.CustomParts.Vertex_Begin
-  result.CustomParts.Vertex_Definitions = th.CustomParts.Vertex_Definitions
-  result.CustomParts.Vertex_MainBegin = th.CustomParts.Vertex_MainBegin
-  result.CustomParts.Vertex_Before_PositionUpdated = th.CustomParts.Vertex_Before_PositionUpdated
-  result.CustomParts.Vertex_Before_NormalUpdated = th.CustomParts.Vertex_Before_NormalUpdated
-  result.CustomParts.Vertex_After_WorldPosComputed = th.CustomParts.Vertex_After_WorldPosComputed
-  result.CustomParts.Vertex_MainEnd = th.CustomParts.Vertex_MainEnd 
+  result.id = name
+  this.stencil.copyTo(result.stencil)
+  this._clonePlugins(result, rootUrl)
+
+  // the custom shader parts and attributes are not serializable properties, so copy them over
+  Object.assign(result.CustomParts, this.CustomParts)
+  if (this._customAttributes) {
+    result._customAttributes = [...this._customAttributes]
+  }
 
   return result
 }
@@ -116,8 +110,6 @@ class ThemeLoader {
       opts.material.diffuseTexture = options.material.diffuseTexture.dark
       diceMatDark.diffuseTexture = await this.getTexture('diffuse', opts)
     }
-    // this must be set again for some reason - does not clone
-    diceMatDark.AddAttribute('customColor')
   }
 
   async getTexture(type, options){

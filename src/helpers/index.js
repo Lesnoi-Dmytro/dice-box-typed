@@ -90,6 +90,11 @@ export const createAsyncQueue = (opts = { dedupe: false }) => {
 // Note: does not work with the 'scene' object or objects with circular references
 export const deepCopy = obj => JSON.parse(JSON.stringify(obj))
 
+// plain copies of BabylonJS Vector3/Quaternion values - Babylon keeps them in internal fields,
+// so the objects themselves don't survive postMessage or JSON in a usable form
+export const toXYZ = v => v ? { x: v.x, y: v.y, z: v.z } : undefined
+export const toXYZW = q => q ? { x: q.x, y: q.y, z: q.z, w: q.w } : undefined
+
 // Sleeper function to delay execution for testing
 export const sleeper = (ms) => {
   return new Promise(resolve => setTimeout(() => resolve(), ms));

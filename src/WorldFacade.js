@@ -201,31 +201,14 @@ class WorldFacade {
 			// map die results back to our rollData
 			// since all rolls are references to this.rollDiceDate the values will be added to those objects
 			group.rolls[die.rollId].value = result.value
+			// pos/quat are plain {x, y, z(, w)} copies made by the dice world
 			if (result.pos && result.quat) {
-				group.rolls[die.rollId].pos = {
-					x: result.pos._x,
-					y: result.pos._y,
-					z: result.pos._z,
-				}
-				group.rolls[die.rollId].quat = {
-					x: result.quat._x,
-					y: result.quat._y,
-					z: result.quat._z,
-					w: result.quat._w,
-				}
-				
+				group.rolls[die.rollId].pos = result.pos
+				group.rolls[die.rollId].quat = result.quat
+
 				if (result.childPos && result.childQuat) {
-					group.rolls[die.rollId].childPos = {
-						x: result.childPos._x,
-						y: result.childPos._y,
-						z: result.childPos._z,
-					}
-					group.rolls[die.rollId].childQuat = {
-						x: result.childQuat._x,
-						y: result.childQuat._y,
-						z: result.childQuat._z,
-						w: result.childQuat._w,
-					}
+					group.rolls[die.rollId].childPos = result.childPos
+					group.rolls[die.rollId].childQuat = result.childQuat
 				}
 			}
 

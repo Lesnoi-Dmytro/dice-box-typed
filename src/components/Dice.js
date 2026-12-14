@@ -1,10 +1,9 @@
 import { Ray } from "@babylonjs/core/Culling/ray";
-import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader';
 import { Color3 } from '@babylonjs/core/Maths/math.color';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector';
 // import { RayHelper } from '@babylonjs/core/Debug';
 import '@babylonjs/core/Meshes/instancedMesh';
-import '../helpers/babylonFileLoader';
+import { importMeshes } from '../helpers/babylonFileLoader';
 
 import { deepCopy } from '../helpers';
 
@@ -135,8 +134,9 @@ class Dice {
       return
     }
 
-    SceneLoader.ImportMeshAsync(null,null, 'data:' + JSON.stringify(modelData) , scene).then(data => {
-      data.meshes.forEach(model => {
+    try {
+      const meshes = importMeshes(modelData, scene)
+      meshes.forEach(model => {
         if(model.name === "__root__") {
           model.dispose()
         }
@@ -186,7 +186,9 @@ class Dice {
       scene.themeData[meshName] = {}
       scene.themeData[meshName].colliderFaceMap = modelData.colliderFaceMap
       scene.themeData[meshName].d4FaceDown = d4FaceDown
-    }).catch(error => console.error(error))
+    } catch (error) {
+      console.error(error)
+    }
     // return collider data so it can be passed to physics
     // TODO: return any physics settings as well
     return modelData.meshes.filter(model => model.name.includes("collider"))

@@ -1,0 +1,26 @@
+{
+	"compilerOptions": {
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
+		"types": ["vite/client"],
+
+		// migration: JS files are compiled alongside TS, but not type-checked yet
+		"allowJs": true,
+		"checkJs": false,
+
+		"strict": true,
+		"noFallthroughCasesInSwitch": true,
+		"noImplicitOverride": true,
+
+		// Vite transpiles each file on its own, without type information
+		"isolatedModules": true,
+		"verbatimModuleSyntax": true,
+
+		// Vite does the bundling; tsc only type-checks
+		"noEmit": true,
+		"skipLibCheck": true
+	},
+	"include": ["src"]
+}

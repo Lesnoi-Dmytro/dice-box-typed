@@ -2,6 +2,7 @@ import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector'
 import Container from './Container'
 import Dice from './Dice'
 import ThemeLoader from './ThemeLoader'
+import { toXYZ, toXYZW } from '../helpers'
 import { createCamera } from './world/camera'
 import { createEngine } from './world/engine'
 import { createLights } from './world/lights'
@@ -421,10 +422,10 @@ class WorldOnscreen {
 				this.onRollResult({
 					rollId: d100.config.rollId,
 					value : d100.value,
-					pos: d100.mesh.position,
-					quat: d100.mesh.rotationQuaternion,
-					childPos: d10.mesh.position,
-					childQuat: d10.mesh.rotationQuaternion,
+					pos: toXYZ(d100.mesh?.position),
+					quat: toXYZW(d100.mesh?.rotationQuaternion),
+					childPos: toXYZ(d10.mesh?.position),
+					childQuat: toXYZW(d10.mesh?.rotationQuaternion),
 				})
 			}
 		} else {
@@ -435,8 +436,8 @@ class WorldOnscreen {
 			this.onRollResult({
 				rollId: die.config.rollId,
 				value: die.value,
-				pos: die.mesh.position,
-				quat: die.mesh.rotationQuaternion,
+				pos: toXYZ(die.mesh?.position),
+				quat: toXYZW(die.mesh?.rotationQuaternion),
 			})
 		}
 		// add to the sleeper count
