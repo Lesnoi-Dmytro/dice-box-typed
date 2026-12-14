@@ -30,11 +30,10 @@
   },
   "type": "module",
   "files": [
-    "dist",
-    "index.d.ts"
+    "dist"
   ],
   "main": "./dist/dice-box.es.js",
-  "types": "./index.d.ts",
+  "types": "./dist/types/index.d.ts",
   "files-dev": [
     "src"
   ],
@@ -42,7 +41,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc",
-    "build": "tsc && vite build",
+    "build": "vite build && tsc -p tsconfig.build.json",
     "serve": "vite preview",
     "prepare": "npm run build"
   },

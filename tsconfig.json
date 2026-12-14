@@ -6,10 +6,6 @@
 		"lib": ["ES2022", "DOM", "DOM.Iterable"],
 		"types": ["vite/client"],
 
-		// migration: JS files are compiled alongside TS, but not type-checked yet
-		"allowJs": true,
-		"checkJs": false,
-
 		"strict": true,
 		"noFallthroughCasesInSwitch": true,
 		"noImplicitOverride": true,

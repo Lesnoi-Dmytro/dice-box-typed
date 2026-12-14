@@ -1,23 +1,48 @@
-import AmmoJS from "../ammo/ammo.wasm.es.js"
+import AmmoJS, { type Ammo as AmmoTypes } from "../ammo/ammo.wasm.es.js"
 import { lerp } from '../helpers'
+import type { DiceBoxConfig, DiceBoxPhysicsOptions } from '../types'
+import type { MeshData, PhysicsCommand, PhysicsDie, PhysicsEvent, PhysicsPortCommand, PhysicsPortEvent } from './world.types'
 
 // Firefox limitation: https://github.com/vitejs/vite/issues/4586
 
+type Vec3 = [number, number, number]
+
+interface PhysicsBody extends AmmoTypes.btRigidBody {
+	id: number | string
+}
+
+interface DieBody extends PhysicsBody {
+	id: number
+	// ms left before a die that is still moving is forced to stop
+	timeout: number
+	mass: number
+	value?: number
+	asleep?: boolean
+}
+
+interface Collider extends MeshData {
+	convexHull: AmmoTypes.btConvexHullShape
+}
+
+type PhysicsConfig = DiceBoxConfig & Required<DiceBoxPhysicsOptions> & {
+	startPosition: Vec3
+}
+
 // there's probably a better place for these variables
-let bodies = []
-let sleepingBodies = []
-let colliders = {}
-let physicsWorld
-let Ammo
-let worldWorkerPort
-let tmpBtTrans
-let sharedVector3
+let bodies: DieBody[] = []
+let sleepingBodies: DieBody[] = []
+const colliders: Record<string, Collider> = {}
+let physicsWorld: AmmoTypes.btDiscreteDynamicsWorld
+let Ammo: typeof AmmoTypes
+let worldWorkerPort: MessagePort
+let tmpBtTrans: AmmoTypes.btTransform
+let sharedVector3: AmmoTypes.btVector3
 let width = 150
 let height = 150
 let aspect = 1
 let stopLoop = false
 
-const defaultOptions = {
+const defaultOptions: Required<DiceBoxPhysicsOptions> = {
 	size: 9.5,
 	startingHeight: 8,
 	spinForce: 6,
@@ -32,26 +57,27 @@ const defaultOptions = {
 	// TODO: toss: "center", "edge", "allEdges"
 }
 
-let config = {...defaultOptions}
+// set by init, which is always the first message
+let config: PhysicsConfig
 
-let emptyVector
-let diceBufferView
+let emptyVector: AmmoTypes.btVector3
+let diceBufferView: Float32Array<ArrayBuffer>
 
-self.onmessage = (e) => {
-  switch (e.data.action) {
-    case "rollDie":
-      rollDie(e.data.sides)
-      break;
-    case "init":
-      init(e.data).then(()=>{
-        self.postMessage({
-          action:"init-complete"
-        })
-      })
-      break
-    case "clearDice":
+const post = (message: PhysicsEvent) => self.postMessage(message)
+const postToWorld = (message: PhysicsPortEvent, transfer: Transferable[] = []) => worldWorkerPort.postMessage(message, transfer)
+
+self.onmessage = (e: MessageEvent<PhysicsCommand>) => {
+	switch (e.data.action) {
+		case "init":
+			init(e.data).then(()=>{
+				post({
+					action:"init-complete"
+				})
+			})
+			break
+		case "clearDice":
 			clearDice()
-      break
+			break
 		case "removeDie":
 			removeDie(e.data.id)
 			break;
@@ -64,56 +90,52 @@ self.onmessage = (e) => {
 		case "updateConfig":
 			updateConfig(e.data.options)
 			break
-    case "connect":
-      worldWorkerPort = e.ports[0]
-      worldWorkerPort.onmessage = (e) => {
-        switch (e.data.action) {
+		case "connect":
+			worldWorkerPort = e.ports[0]
+			worldWorkerPort.onmessage = (e: MessageEvent<PhysicsPortCommand>) => {
+				switch (e.data.action) {
 					case "initBuffer":
 						diceBufferView = new Float32Array(e.data.diceBuffer)
 						diceBufferView[0] = -1
 						break;
 					case "loadModels":
-						// console.log('e.data', e.data)
 						loadModels(e.data.options)
 						break;
-          case "addDie":
+					case "addDie": {
 						if(e.data.options.newStartPoint){
 							setStartPosition()
 						}
-            const newDie = addDie(e.data.options)
+						const newDie = addDie(e.data.options)
 						if (newDie.value === undefined) {
 							rollDie(newDie)
 						}
-            break;
-          case "rollDie":
-						// TODO: this won't work, need a die object
-            rollDie(e.data.id)
-            break;
+						break;
+					}
 					case "removeDie":
 						removeDie(e.data.id)
 						break;
-          case "stopSimulation":
-            stopLoop = true
-            break;
-          case "resumeSimulation":
+					case "stopSimulation":
+						stopLoop = true
+						break;
+					case "resumeSimulation":
 						if(e.data.newStartPoint){
 							setStartPosition()
 						}
-            stopLoop = false
+						stopLoop = false
 						loop()
-            break;
+						break;
 					case "stepSimulation":
 						diceBufferView = new Float32Array(e.data.diceBuffer)
 						loop()
 						break;
-          default:
-            console.error("action not found in physics worker from worldOffscreen worker:", e.data.action)
-        }
-      }
-      break
-    default:
-      console.error("action not found in physics worker:", e.data.action)
-  }
+					default:
+						console.error("action not found in physics worker from worldOffscreen worker:", (e.data as { action: string }).action)
+				}
+			}
+			break
+		default:
+			console.error("action not found in physics worker:", (e.data as { action: string }).action)
+	}
 }
 
 
@@ -133,7 +155,7 @@ const computeSpin = (spin = defaultOptions.spinForce, spinScale = 40) => {
 	return spin/spinScale
 }
 
-const computeThrowForce = (throwForce = defaultOptions.throwForce, mass = defaultOptions.mass, scale = defaultOptions.scale) => {
+const computeThrowForce = (throwForce = defaultOptions.throwForce, mass = defaultOptions.mass, scale: number) => {
 	return throwForce / 2 / mass * (1 + scale / 6)
 }
 
@@ -146,37 +168,34 @@ const computeStartingHeight = (height = defaultOptions.startingHeight) => {
 
 // runs when the worker loads to set up the Ammo physics world and load our colliders
 // loaded colliders will be cached and added to the world in a later post message
-const init = async (data) => {
+const init = async (data: { width: number, height: number, options: DiceBoxConfig }) => {
 	width = data.width
 	height = data.height
 	aspect = width / height
 
-	config = {...config,...data.options}
+	config = {...defaultOptions, ...data.options, startPosition: [0, 0, 0]}
 	config.gravity = computeGravity(config.gravity, config.mass)
 	config.mass = computeMass(config.mass)
 	config.spinForce = computeSpin(config.spinForce)
 	config.throwForce = computeThrowForce(config.throwForce,config.mass,config.scale)
 	config.startingHeight = computeStartingHeight(config.startingHeight)
 
-	const ammoWASM = {
-		// locateFile: () => '../../node_modules/ammo.js/builds/ammo.wasm.wasm'
+	Ammo = await new AmmoJS({
 		locateFile: () => `${config.origin + config.assetPath}ammo/ammo.wasm.wasm`
-	}
-
-	Ammo = await new AmmoJS(ammoWASM)
+	})
 
 	tmpBtTrans = new Ammo.btTransform()
 	sharedVector3 = new Ammo.btVector3(0, 0, 0)
 	emptyVector = setVector3(0,0,0)
 
 	setStartPosition()
-	
+
 	physicsWorld = setupPhysicsWorld()
 
 	addBoxToWorld(config.size, config.startingHeight + 10)
 }
 
-const updateConfig = (options) => {
+const updateConfig = (options: DiceBoxConfig) => {
 	config = {...config, ...options}
 	if(options.mass){
 		config.mass = computeMass(config.mass)
@@ -184,7 +203,7 @@ const updateConfig = (options) => {
 	if(options.mass || options.gravity) {
 		config.gravity = computeGravity(config.gravity, config.mass)
 	}
-	
+
 	if(options.spinForce) {
 		config.spinForce = computeSpin(config.spinForce)
 	}
@@ -192,7 +211,7 @@ const updateConfig = (options) => {
 		config.throwForce = computeThrowForce(config.throwForce, config.mass, config.scale)
 	}
 	if(options.startingHeight) {
-		computeStartingHeight(config.startingHeight)
+		config.startingHeight = computeStartingHeight(config.startingHeight)
 	}
 
 	removeBoxFromWorld()
@@ -203,16 +222,13 @@ const updateConfig = (options) => {
 	})
 }
 
-// options object with colliders and meshName are required
-const loadModels = async ({colliders: modelData, meshName}) => {
-
+// turn our model data into convex hull items for the physics world
+const loadModels = ({colliders: modelData, meshName}: { colliders: MeshData[], meshName: string }) => {
 	let has_d100 = false
 	let has_d10 = false
 
-	// turn our model data into convex hull items for the physics world
-	modelData.forEach((model,i) => {
-		colliders[meshName + '_' + model.name] = model
-		colliders[meshName + '_' + model.name].convexHull = createConvexHull(model)
+	modelData.forEach((model) => {
+		colliders[meshName + '_' + model.name] = {...model, convexHull: createConvexHull(model)}
 		if (!has_d10) {
 			has_d10 = model.id === "d10_collider"
 		}
@@ -225,33 +241,23 @@ const loadModels = async ({colliders: modelData, meshName}) => {
 	}
 }
 
-const setVector3 = (x,y,z) => {
+const setVector3 = (x: number, y: number, z: number) => {
 	sharedVector3.setValue(x,y,z)
 	return sharedVector3
 }
 
 const setStartPosition = () => {
 	let size = config.size
-	// let envelopeSize = size * .6 / 2
 	let edgeOffset = .5
 	let xMin = size * aspect / 2 - edgeOffset
 	let xMax = size * aspect / -2 + edgeOffset
 	let yMin = size / 2 - edgeOffset
 	let yMax = size / -2 + edgeOffset
-	// let xEnvelope = lerp(envelopeSize * aspect - edgeOffset * aspect, -envelopeSize * aspect + edgeOffset * aspect, Math.random())
 	let xEnvelope = lerp(xMin, xMax, Math.random())
 	let yEnvelope = lerp(yMin, yMax, Math.random())
 	let tossFromTop = Math.round(Math.random())
 	let tossFromLeft = Math.round(Math.random())
 	let tossX = Math.round(Math.random())
-	// console.log(`throw coming from`, tossX ? tossFromTop ? "top" : "bottom" : tossFromLeft ? "left" : "right")
-
-	// forces = {
-	// 	xMinForce: tossX ? -config.throwForce * aspect : tossFromLeft ? config.throwForce * aspect * .3 : -config.throwForce * aspect * .3,
-	// 	xMaxForce: tossX ? config.throwForce * aspect : tossFromLeft ? config.throwForce * aspect * 1 : -config.throwForce * aspect * 1,
-	// 	zMinForce: tossX ? tossFromTop ? config.throwForce * .3 : -config.throwForce * .3 : -config.throwForce,
-	// 	zMaxForce: tossX ? tossFromTop ? config.throwForce * 1 : -config.throwForce * 1 : config.throwForce,
-	// }
 
 	config.startPosition = [
 		// tossing on x axis then z should be locked to top or bottom
@@ -260,11 +266,9 @@ const setStartPosition = () => {
 		config.startingHeight,
 		tossX ? tossFromTop ? yMax : yMin : yEnvelope
 	]
-
-	// console.log(`startPosition`, config.startPosition)
 }
 
-const createConvexHull = (mesh) => {
+const createConvexHull = (mesh: MeshData) => {
 	const convexMesh = new Ammo.btConvexHullShape()
 
 	let count = mesh.positions.length
@@ -273,44 +277,43 @@ const createConvexHull = (mesh) => {
 		let v = setVector3(mesh.positions[i], mesh.positions[i+1], mesh.positions[i+2])
 		convexMesh.addPoint(v, true)
 	}
-	
+
 	convexMesh.setLocalScaling(setVector3(mesh.scaling[0] * config.scale, mesh.scaling[1] * config.scale, mesh.scaling[2] * config.scale))
 
 	return convexMesh
 }
 
-const createRigidBody = (collisionShape, params) => {
-	// apply params
+interface RigidBodyParams {
+	mass?: number
+	collisionFlags?: number
+	pos?: Vec3
+	quat?: [number, number, number, number]
+	friction?: number
+	restitution?: number
+}
+
+const createRigidBody = (collisionShape: AmmoTypes.btCollisionShape, params: RigidBodyParams) => {
 	const {
 		mass = .1,
 		collisionFlags = 0,
-		// pos = { x: 0, y: 0, z: 0 },
-		// quat = { x: 0, y: 0, z: 0, w: 1 }
 		pos = [0,0,0],
-		// quat = [0,0,0,-1],
 		quat = [
 			lerp(-1.5, 1.5, Math.random()),
 			lerp(-1.5, 1.5, Math.random()),
 			lerp(-1.5, 1.5, Math.random()),
 			-1
 		],
-		scale = [1,1,1],
 		friction = config.friction,
 		restitution = config.restitution
 	} = params
 
 	// apply position and rotation
 	const transform = new Ammo.btTransform()
-	// console.log(`collisionShape scaling `, collisionShape.getLocalScaling().x(),collisionShape.getLocalScaling().y(),collisionShape.getLocalScaling().z())
 	transform.setIdentity()
 	transform.setOrigin(setVector3(pos[0], pos[1], pos[2]))
 	transform.setRotation(
 		new Ammo.btQuaternion(quat[0], quat[1], quat[2], quat[3])
 	)
-	// collisionShape.setLocalScaling(new Ammo.btVector3(1.1, -1.1, 1.1))
-	// transform.ScalingToRef()
-	// set the scale of the collider
-	// collisionShape.setLocalScaling(new Ammo.btVector3(scale[0],scale[1],scale[2]))
 
 	// create the rigid body
 	const motionState = new Ammo.btDefaultMotionState(transform)
@@ -323,7 +326,7 @@ const createRigidBody = (collisionShape, params) => {
 		localInertia
 	)
 	const rigidBody = new Ammo.btRigidBody(rbInfo)
-	
+
 	// rigid body properties
 	if (mass > 0) rigidBody.setActivationState(4) // Disable deactivation
 	rigidBody.setCollisionFlags(collisionFlags)
@@ -331,130 +334,64 @@ const createRigidBody = (collisionShape, params) => {
 	rigidBody.setRestitution(restitution)
 	rigidBody.setDamping(config.linearDamping, config.angularDamping)
 
-	// ad rigid body to physics world
-	// physicsWorld.addRigidBody(rigidBody)
-
 	return rigidBody
-
 }
+
 // cache for box parts so it can be removed after a new one has been made
-let boxParts = []
-const addBoxToWorld = (size, height) => {
-	const tempParts = []
-	// ground
-	const localInertia = setVector3(0, 0, 0);
+let boxParts: PhysicsBody[] = []
 
-	const groundTransform = new Ammo.btTransform()
-	groundTransform.setIdentity()
-	groundTransform.setOrigin(setVector3(0, -.5, 0))
-	const groundShape = new Ammo.btBoxShape(setVector3(size * aspect, 1, size))
-	const groundMotionState = new Ammo.btDefaultMotionState(groundTransform)
-	const groundInfo = new Ammo.btRigidBodyConstructionInfo(0, groundMotionState, groundShape, localInertia)
-	const groundBody = new Ammo.btRigidBody(groundInfo)
-	groundBody.id='box_bottom'
-	groundBody.setFriction(config.friction)
-	groundBody.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(groundBody)
-	tempParts.push(groundBody)
+const addBoxPart = (id: string, origin: Vec3, halfExtents: Vec3) => {
+	const transform = new Ammo.btTransform()
+	transform.setIdentity()
+	transform.setOrigin(setVector3(...origin))
+	const shape = new Ammo.btBoxShape(setVector3(...halfExtents))
+	const motionState = new Ammo.btDefaultMotionState(transform)
+	const info = new Ammo.btRigidBodyConstructionInfo(0, motionState, shape, setVector3(0, 0, 0))
+	const body = Object.assign(new Ammo.btRigidBody(info), { id })
+	body.setFriction(config.friction)
+	body.setRestitution(config.restitution)
+	physicsWorld.addRigidBody(body)
+	return body
+}
 
-	const ceilingTransform = new Ammo.btTransform()
-	ceilingTransform.setIdentity()
-	ceilingTransform.setOrigin(setVector3(0, height - .5, 0))
-	const ceilingShape = new Ammo.btBoxShape(setVector3(size * aspect, 1, size))
-	const ceilingMotionState = new Ammo.btDefaultMotionState(ceilingTransform)
-	const ceilingInfo = new Ammo.btRigidBodyConstructionInfo(0, ceilingMotionState, ceilingShape, localInertia)
-	const ceilingBody = new Ammo.btRigidBody(ceilingInfo)
-	ceilingBody.id='box_top'
-	ceilingBody.setFriction(config.friction)
-	ceilingBody.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(ceilingBody)
-	tempParts.push(ceilingBody)
-
-	const wallTopTransform = new Ammo.btTransform()
-	wallTopTransform.setIdentity()
-	wallTopTransform.setOrigin(setVector3(0, 0, (size/-2) - .5))
-	const wallTopShape = new Ammo.btBoxShape(setVector3(size * aspect, height, 1))
-	const topMotionState = new Ammo.btDefaultMotionState(wallTopTransform)
-	const topInfo = new Ammo.btRigidBodyConstructionInfo(0, topMotionState, wallTopShape, localInertia)
-	const topBody = new Ammo.btRigidBody(topInfo)
-	topBody.id='box_wall_north'
-	topBody.setFriction(config.friction)
-	topBody.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(topBody)
-	tempParts.push(topBody)
-
-	const wallBottomTransform = new Ammo.btTransform()
-	wallBottomTransform.setIdentity()
-	wallBottomTransform.setOrigin(setVector3(0, 0, (size/2) + .5))
-	const wallBottomShape = new Ammo.btBoxShape(setVector3(size * aspect, height, 1))
-	const bottomMotionState = new Ammo.btDefaultMotionState(wallBottomTransform)
-	const bottomInfo = new Ammo.btRigidBodyConstructionInfo(0, bottomMotionState, wallBottomShape, localInertia)
-	const bottomBody = new Ammo.btRigidBody(bottomInfo)
-	bottomBody.id='box_wall_south'
-	bottomBody.setFriction(config.friction)
-	bottomBody.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(bottomBody)
-	tempParts.push(bottomBody)
-
-	const wallRightTransform = new Ammo.btTransform()
-	wallRightTransform.setIdentity()
-	wallRightTransform.setOrigin(setVector3((size * aspect / -2) - .5, 0, 0))
-	const wallRightShape = new Ammo.btBoxShape(setVector3(1, height, size))
-	const rightMotionState = new Ammo.btDefaultMotionState(wallRightTransform)
-	const rightInfo = new Ammo.btRigidBodyConstructionInfo(0, rightMotionState, wallRightShape, localInertia)
-	const rightBody = new Ammo.btRigidBody(rightInfo)
-	rightBody.id='box_wall_east'
-	rightBody.setFriction(config.friction)
-	rightBody.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(rightBody)
-	tempParts.push(rightBody)
-
-	const wallLeftTransform = new Ammo.btTransform()
-	wallLeftTransform.setIdentity()
-	wallLeftTransform.setOrigin(setVector3((size * aspect / 2) + .5, 0, 0))
-	const wallLeftShape = new Ammo.btBoxShape(setVector3(1, height, size))
-	const leftMotionState = new Ammo.btDefaultMotionState(wallLeftTransform)
-	const leftInfo = new Ammo.btRigidBodyConstructionInfo(0, leftMotionState, wallLeftShape, localInertia)
-	const leftBody = new Ammo.btRigidBody(leftInfo)
-	leftBody.id='box_wall_west'
-	leftBody.setFriction(config.friction)
-	leftBody.setRestitution(config.restitution)
-	physicsWorld.addRigidBody(leftBody)
-	tempParts.push(leftBody)
+const addBoxToWorld = (size: number, height: number) => {
+	const tempParts = [
+		addBoxPart('box_bottom', [0, -.5, 0], [size * aspect, 1, size]),
+		addBoxPart('box_top', [0, height - .5, 0], [size * aspect, 1, size]),
+		addBoxPart('box_wall_north', [0, 0, (size/-2) - .5], [size * aspect, height, 1]),
+		addBoxPart('box_wall_south', [0, 0, (size/2) + .5], [size * aspect, height, 1]),
+		addBoxPart('box_wall_east', [(size * aspect / -2) - .5, 0, 0], [1, height, size]),
+		addBoxPart('box_wall_west', [(size * aspect / 2) + .5, 0, 0], [1, height, size]),
+	]
 
 	if(boxParts.length){
 		removeBoxFromWorld()
 	}
-	boxParts = [...tempParts]
+	boxParts = tempParts
 }
 
 const removeBoxFromWorld = () => {
 	boxParts.forEach(part => physicsWorld.removeRigidBody(part))
 }
 
-const addDie = (options) => {
-	const { sides, id, meshName, scale, pos, quat, value } = options
+const addDie = ({ sides, id, meshName, pos, quat, value }: PhysicsDie) => {
 	const dieType = Number.isInteger(sides) ? `d${sides}` : sides
-	let cType = `${dieType}_collider`
-	const comboKey = `${meshName}_${cType}`
+	const comboKey = `${meshName}_${dieType}_collider`
 	const colliderMass = colliders[comboKey]?.physicsMass || .1
 	const mass = colliderMass * config.mass * config.scale // feature? mass should go up with scale, but it throws off the throwForce and spinForce scaling
 	// TODO: incorporate colliders physicsFriction and physicsRestitution settings
-	// clone the collider
 
-	const newDie = createRigidBody(colliders[comboKey].convexHull, {
+	const body = createRigidBody(colliders[comboKey].convexHull, {
 		mass,
-		scaling: colliders[comboKey].scaling,
 		pos: !pos ? config.startPosition : [pos.x, pos.y, pos.z],
 		quat: !quat ? undefined : [quat.x, quat.y, quat.z, quat.w],
 	})
-	newDie.id = id
-	newDie.timeout = pos && quat ? 50 : config.settleTimeout
-	newDie.mass = mass
-
-	if (value !== undefined) {
-		newDie.value = value
-	}
+	const newDie: DieBody = Object.assign(body, {
+		id,
+		timeout: pos && quat ? 50 : config.settleTimeout,
+		mass,
+		value,
+	})
 
 	physicsWorld.addRigidBody(newDie)
 	bodies.push(newDie)
@@ -462,7 +399,7 @@ const addDie = (options) => {
 	return newDie
 }
 
-const rollDie = (die) => {
+const rollDie = (die: DieBody) => {
 	// lerp picks a random number between two values
 	die.setLinearVelocity(setVector3(
 		lerp(-config.startPosition[0] * .5, -config.startPosition[0] * config.throwForce, Math.random()),
@@ -482,24 +419,17 @@ const rollDie = (die) => {
 	// linear scale was no good - this creates a nice power curve
 	const scale = Math.abs(config.scale - 1) + config.scale * config.scale * (die.mass/config.mass) * .75
 
-	// console.log('scale', scale)
-	
 	die.applyImpulse(force, setVector3(scale, scale, scale))
-
 }
 
-const removeDie = (id) => {
+const removeDie = (id: number) => {
 	sleepingBodies = sleepingBodies.filter((die) => {
 		let match = die.id === id
 		if(match){
-			// remove the mesh from the scene
 			physicsWorld.removeRigidBody(die)
 		}
 		return !match
 	})
-
-	// step the animation forward
-	// requestAnimationFrame(loop)
 }
 
 const clearDice = () => {
@@ -507,10 +437,8 @@ const clearDice = () => {
 		diceBufferView.fill(0)
 	}
 	stopLoop = true
-	// clear all bodies
 	bodies.forEach(body => physicsWorld.removeRigidBody(body))
 	sleepingBodies.forEach(body => physicsWorld.removeRigidBody(body))
-	// clear cache arrays
 	bodies = []
 	sleepingBodies = []
 }
@@ -532,65 +460,58 @@ const setupPhysicsWorld = () => {
 	return World
 }
 
-const update = (delta) => {
+const update = (delta: number) => {
 	// step world
 	const deltaTime = delta / 1000
-	
-	// console.time("stepSimulation")
+
 	physicsWorld.stepSimulation(deltaTime, 2, 1 / 90) // higher number = slow motion
-	// console.timeEnd("stepSimulation")
 
 	diceBufferView[0] = bodies.length
 
 	// Detect collisions
-    const numManifolds = physicsWorld.getDispatcher().getNumManifolds();
-    for (let i = 0; i < numManifolds; i++) {
-        const contactManifold = physicsWorld.getDispatcher().getManifoldByIndexInternal(i);
-        const body0 = Ammo.castObject(contactManifold.getBody0(), Ammo.btRigidBody);
-        const body1 = Ammo.castObject(contactManifold.getBody1(), Ammo.btRigidBody);
+	const numManifolds = physicsWorld.getDispatcher().getNumManifolds();
+	for (let i = 0; i < numManifolds; i++) {
+		const contactManifold = physicsWorld.getDispatcher().getManifoldByIndexInternal(i);
+		const body0 = Ammo.castObject(contactManifold.getBody0(), Ammo.btRigidBody) as PhysicsBody;
+		const body1 = Ammo.castObject(contactManifold.getBody1(), Ammo.btRigidBody) as PhysicsBody;
 
-        const rb0Id = body0.id;
-        const rb1Id = body1.id;
+		let totalForce = 0;
 
-        let totalForce = 0;
+		// Calculate collision force
+		const numContacts = contactManifold.getNumContacts();
+		for (let j = 0; j < numContacts; j++) {
+			const contactPoint = contactManifold.getContactPoint(j);
 
-        // Calculate collision force
-        const numContacts = contactManifold.getNumContacts();
-        for (let j = 0; j < numContacts; j++) {
-            const contactPoint = contactManifold.getContactPoint(j);
+			// Check if the contact point indicates collision (penetration depth)
+			if (contactPoint.getDistance() < 0) {
+				// Relative velocity of the two bodies at the contact point
+				const normal = contactPoint.get_m_normalWorldOnB();
 
-            // Check if the contact point indicates collision (penetration depth)
-            if (contactPoint.getDistance() < 0) {
-                // Relative velocity of the two bodies at the contact point
-                const normal = contactPoint.get_m_normalWorldOnB();
+				const velocity0 = body0.getLinearVelocity();
+				const velocity1 = body1.getLinearVelocity();
 
-                const velocity0 = body0.getLinearVelocity();
-                const velocity1 = body1.getLinearVelocity();
+				const relativeVelocity = new Ammo.btVector3();
+				relativeVelocity.setValue(
+					velocity0.x() - velocity1.x(),
+					velocity0.y() - velocity1.y(),
+					velocity0.z() - velocity1.z()
+				);
 
-                // Calculate relative velocity
-                const relativeVelocity = new Ammo.btVector3();
-                relativeVelocity.setValue(
-                    velocity0.x() - velocity1.x(),
-                    velocity0.y() - velocity1.y(),
-                    velocity0.z() - velocity1.z()
-                );
+				// Calculate the force (F = m * a) based on velocity and collision normal
+				const collisionForce = normal.dot(relativeVelocity);
+				totalForce += Math.abs(collisionForce);
+			}
+		}
 
-                // Calculate the force (F = m * a) based on velocity and collision normal
-                const collisionForce = normal.dot(relativeVelocity);
-                totalForce += Math.abs(collisionForce);  // Add to total collision force
-							}
-						}
-						
-        if (totalForce > 0) {
-            // Send the collision data to the main thread
-            self.postMessage({
-                action: "collision",
-                body0Id: rb0Id,
-                body1Id: rb1Id,
-                force: totalForce
-            });
-        }
-    }
+		if (totalForce > 0) {
+			post({
+				action: "collision",
+				body0Id: body0.id,
+				body1Id: body1.id,
+				force: totalForce
+			});
+		}
+	}
 
 	// looping backwards since bodies are removed as they are put to sleep
 	for (let i = bodies.length - 1; i >= 0; i--) {
@@ -639,10 +560,8 @@ const loop = () => {
 	last = now
 
 	if(!stopLoop && diceBufferView.byteLength) {
-		// console.time("physics")
 		update(delta)
-		// console.timeEnd("physics")
-		worldWorkerPort.postMessage({
+		postToWorld({
 			action: 'updates',
 			diceBuffer: diceBufferView.buffer
 		}, [diceBufferView.buffer])

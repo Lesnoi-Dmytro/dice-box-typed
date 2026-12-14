@@ -17,13 +17,11 @@ import '@babylonjs/core/Engines/AbstractEngine/abstractEngine.texture'
 import '@babylonjs/core/Engines/thinEngine.lazyClear' // used when binding the shadow map render target
 import '@babylonjs/core/Engines/thinEngine.scissor'
 
-function createEngine(canvas) {
-  const engine = new Engine(canvas, true, {
+function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas) {
+  return new Engine(canvas, true, {
     preserveDrawingBuffer: true,
     stencil: true,
   })
-
-  return engine
 }
 
 export { createEngine }
