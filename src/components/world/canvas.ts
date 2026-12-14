@@ -1,9 +1,14 @@
 import './canvas.css'
 
-function createCanvas(options) {
+interface CanvasOptions {
+  selector?: string | null
+  id: string
+}
+
+function createCanvas(options: CanvasOptions): HTMLCanvasElement {
   const { selector, id } = options
 
-  let container = document.body
+  let container: Element | null = document.body
   let canvas = document.createElement('canvas')
   canvas.id = id
   canvas.classList.add('dice-box-canvas')
@@ -20,7 +25,7 @@ function createCanvas(options) {
     }
   }
 
-  const existing = container.querySelector(`#${id}`)
+  const existing = container.querySelector<HTMLCanvasElement>(`#${id}`)
   if (existing) {
     return existing;
   } else {
