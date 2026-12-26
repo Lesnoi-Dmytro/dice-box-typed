@@ -1,6 +1,6 @@
 # Dice-Box &middot; [![GitHub license](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/frankieali/infima-extras/blob/main/LICENSE) [![npm version](https://img.shields.io/npm/v/@3d-dice/dice-box.svg?style=flat)](https://www.npmjs.com/package/@3d-dice/dice-box)
 
-High performance 3D dice roller module made with [BabylonJS](https://www.babylonjs.com/), [AmmoJS](https://github.com/kripken/ammo.js/) and implemented with [web workers](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Using_web_workers) and [offscreenCanvas](https://doc.babylonjs.com/divingDeeper/scene/offscreenCanvas). Designed to be easy to integrate into your own JavaScript app.
+High performance 3D dice roller module made with [BabylonJS](https://www.babylonjs.com/), [Jolt Physics](https://github.com/jrouwe/JoltPhysics.js) and implemented with [web workers](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Using_web_workers) and [offscreenCanvas](https://doc.babylonjs.com/divingDeeper/scene/offscreenCanvas). Designed to be easy to integrate into your own JavaScript app.
 
 ![Demo Screenshot](https://github.com/3d-dice/dice-box/blob/main/dice-screenshot.jpg)
 
@@ -58,6 +58,19 @@ diceBox.init().then(() => {
 ## Usage
 
 Dice-Box can only accept simple dice notations and a modifier such as `2d20` or `2d6+4` It returns a result object once the dice have stopped rolling. For more advanced rolling features you'll want to look at adding [dice-parser-interface](https://github.com/3d-dice/dice-parser-interface) which supports the full [Roll20 Dice Specification](https://help.roll20.net/hc/en-us/articles/360037773133-Dice-Reference#DiceReference-RollTemplates).
+
+### Tracking rerolled dice
+
+Every die result has a `dieId` that stays the same when the die is rerolled, while its `rollId` can change:
+
+```javascript
+const [first, second] = await diceBox.roll("2d6");
+const [rerolled] = await diceBox.reroll(second, { remove: true });
+
+rerolled.dieId === second.dieId; // true
+```
+
+`dieId`s are unique until the box is cleared, which `roll`, `showResults` and `clear` do.
 
 ### Configuration Options
 See [Configuration Options](https://fantasticdice.games/docs/usage/config#configuration-options) on the docs site

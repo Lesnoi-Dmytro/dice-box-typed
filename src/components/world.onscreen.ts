@@ -5,7 +5,7 @@ import type { Scene } from '@babylonjs/core/scene'
 import Container from './Container'
 import Dice, { type DieMetadata } from './Dice'
 import ThemeLoader from './ThemeLoader'
-import { toXYZ, toXYZW } from '../helpers'
+import { D10_ID_OFFSET, toXYZ, toXYZW } from '../helpers'
 import { createCamera } from './world/camera'
 import { createEngine } from './world/engine'
 import { createLights, type Lights } from './world/lights'
@@ -297,7 +297,7 @@ class WorldOnscreen implements DiceWorld {
 		// for d100's we need to add an additional d10 and pair it up with the d100 just created
 		if(options.sides === 100 && options.data !== 'single') {
 			// spread the options in order to pass a matching theme
-			const d10Options = {...diceOptions, dieType: 'd10', sides: 10, id: newDie.id + 10000}
+			const d10Options = {...diceOptions, dieType: 'd10', sides: 10, id: newDie.id + D10_ID_OFFSET}
 			Dice.loadDie(d10Options, this.#scene)
 			const d10Instance = new Dice(d10Options, this.#scene)
 			// identify the parent of this d10 so we can calculate the roll result later
@@ -403,15 +403,15 @@ class WorldOnscreen implements DiceWorld {
 
 	async handleAsleep(die: CachedDie){
 		die.asleep = true
+		const partnerAsleep = die.d10Instance?.asleep || die.dieParent?.asleep
 
 		if(die instanceof Dice) {
 			await Dice.getRollResult(die, this.#scene)
 		}
 
 		if(die.d10Instance || die.dieParent) {
-			// if one of the pair is asleep and the other isn't then it falls through without getting the roll result
-			// otherwise both dice in the d100 are asleep and ready to calc their roll result
-			if(die.d10Instance?.asleep || die.dieParent?.asleep) {
+			// the first die of the pair to fall asleep falls through, the second one reports the result of both
+			if(partnerAsleep) {
 				const d100 = die.dieParent ?? die
 				const d10 = die.d10Instance ?? die
 				if(d100.rawValue){

@@ -6,6 +6,8 @@ export interface DieData extends DiePose {
 	groupId: number
 	collectionId: number
 	rollId: number | string
+	dieId: number | string
+	/** internal id used by the dice world and the physics worker, never exposed to consumers */
 	id: number
 	theme: string
 	themeColor: string
@@ -69,7 +71,7 @@ export interface PhysicsDie extends Pick<DiePose, 'pos' | 'quat'> {
 
 // main thread <-> physics worker
 export type PhysicsCommand =
-	| { action: 'init', width: number, height: number, options: DiceBoxConfig }
+	| { action: 'init', width: number, height: number, options: DiceBoxConfig, joltLoaderUrl: string, joltWasmUrl: string }
 	| { action: 'connect' }
 	| { action: 'resize', width: number, height: number }
 	| { action: 'updateConfig', options: DiceBoxConfig }
@@ -78,6 +80,7 @@ export type PhysicsCommand =
 
 export type PhysicsEvent =
 	| { action: 'init-complete' }
+	| { action: 'init-failed', message: string }
 	| { action: 'collision', body0Id: number | string, body1Id: number | string, force: number }
 
 // dice world <-> physics worker, through the MessageChannel set up by the 'connect' commands.

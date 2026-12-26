@@ -3,12 +3,6 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
 	base: process.env.NODE_ENV === 'production' ? './' : './src',
-	worker: {
-		rolldownOptions: {
-			// only required by the Node.js branch of the Emscripten generated Ammo loader, never in the browser
-			external: ['fs', 'path'],
-		},
-	},
 	build: {
 		lib: {
 			entry: path.resolve(import.meta.dirname, 'src/index.ts'),
