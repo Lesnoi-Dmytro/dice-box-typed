@@ -5,7 +5,7 @@ import joltWasmUrl from 'jolt-physics/jolt-physics.wasm.wasm?url&no-inline'
 import physicsWorker from './components/physics.worker?worker&inline'
 import { createCanvas } from './components/world/canvas'
 import type { DiceWorld, DieData, PhysicsCommand, PhysicsEvent } from './components/world.types'
-import { createAsyncQueue, debounce, hexToRGB, Random, webgl_support } from './helpers'
+import { createAsyncQueue, D10_ID_OFFSET, debounce, hexToRGB, Random, webgl_support } from './helpers'
 import type {
 	DiceBoxCallbacks,
 	DiceBoxConfig,
@@ -55,6 +55,8 @@ interface RollGroup extends ParsedRoll {
 
 type ThemeConfigFile = Omit<DiceBoxTheme, 'theme' | 'basePath' | 'meshFilePath' | 'meshName'>
 
+const toPublicDie = ({ collectionId, removeCollectionId, id, meshName, ...die }: DieData) => die as DiceRollResult
+
 // the dice added or removed by one method call - its promise resolves once all of them are done
 class Collection<T> {
 	completedRolls = 0
@@ -98,6 +100,7 @@ class DiceBox {
 	#collectionIndex = 0
 	#groupIndex = 0
 	#rollIndex = 0
+	#dieIndex = 0
 	#idIndex = 0
 	#diceWorld?: DiceWorld
 	#diceWorldPromise?: Promise<void>
@@ -201,7 +204,7 @@ class DiceBox {
 					onInitFailed(new Error(e.data.message))
 					break
 				case "collision":
-					this.onCollision(e.data.body0Id, e.data.body1Id, e.data.force)
+					this.onCollision(this.#toPublicBodyId(e.data.body0Id), this.#toPublicBodyId(e.data.body1Id), e.data.force)
 					break
 			}
 		}
@@ -213,6 +216,13 @@ class DiceBox {
 			joltLoaderUrl,
 			joltWasmUrl,
 		})
+	}
+
+	// walls already have public string ids
+	#toPublicBodyId(bodyId: number | string): number | string {
+		if (typeof bodyId === 'string') return bodyId
+		const die = Object.values(this.#dice).find(({ id }) => id === bodyId || id + D10_ID_OFFSET === bodyId)
+		return die?.dieId ?? -1
 	}
 
 	#postToPhysics(message: PhysicsCommand, transfer: Transferable[] = []) {
@@ -268,12 +278,10 @@ class DiceBox {
 
 			collection.completedRolls++
 			if (collection.completedRolls === collection.rolls.length) {
-				// collectionId, id and meshName are internal values
-				collection.resolve(collection.rolls.map(({ collectionId, id, meshName, ...rest }) => rest as DiceRollResult))
+				collection.resolve(collection.rolls.map(toPublicDie))
 			}
 
-			const { collectionId, id, ...returnDie } = die
-			this.onDieComplete(returnDie as DiceRollResult)
+			this.onDieComplete(toPublicDie(die))
 		}
 		world.onRollComplete = () => {
 			this.onRollComplete(this.getRollResults())
@@ -297,8 +305,7 @@ class DiceBox {
 			if (collection.completedRolls === collection.rolls.length) {
 				collection.resolve(collection.rolls.map(({ id, ...rest }: DiceRollResult & { id?: number }) => rest))
 			}
-			const { collectionId, id, removeCollectionId, meshName, ...returnDie } = die
-			this.onRemoveComplete(returnDie as DiceRollResult)
+			this.onRemoveComplete(toPublicDie(die))
 		}
 
 		await Promise.all([this.#diceWorldPromise, this.#dicePhysicsPromise])
@@ -443,6 +450,7 @@ class DiceBox {
 		this.#collectionIndex = 0
 		this.#groupIndex = 0
 		this.#rollIndex = 0
+		this.#dieIndex = 0
 		this.#idIndex = 0
 		this.#rollCollections = {}
 		this.#removeCollections = {}
@@ -512,7 +520,7 @@ class DiceBox {
 		return collection.promise
 	}
 
-	/** Rolls the dice again as new dice in the same groups, optionally removing the old ones */
+	/** Rolls the dice again in the same groups, optionally removing the old ones. The new results keep the dieId of the old ones. */
 	reroll(notation: DiceRollResult | DiceRollResult[], { remove = false, hide = false, newStartPoint = true }: RerollOptions = {}): Promise<DiceRollResult[]> {
 		// TODO: add hide if you want to keep the die result for an external parser
 		const rollArray = Array.isArray(notation) ? notation : [notation]
@@ -589,7 +597,8 @@ class DiceBox {
 			// TODO: should I validate that added dice are only joining groups of the same "sides" value - e.g.: d6's can only be added to groups when sides: 6? Probably.
 			for (let i = 0, len = notation.qty; i < len; i++) {
 				const rollId = notation.rollId !== undefined ? notation.rollId : this.#rollIndex++
-				const id = notation.id !== undefined ? notation.id : this.#idIndex++
+				const dieId = notation.dieId !== undefined && i === 0 ? notation.dieId : this.#dieIndex++
+				const id = this.#idIndex++
 				index = notation.groupId !== undefined ? notation.groupId : this.#groupIndex
 
 				// model names use die types such as 'd20', while results use numeric sides for standard dice
@@ -606,6 +615,7 @@ class DiceBox {
 					groupId: index,
 					collectionId: collection.id,
 					rollId,
+					dieId,
 					id,
 					theme,
 					themeColor,
@@ -687,6 +697,11 @@ class DiceBox {
 			if (roll.rollId !== undefined && Object.hasOwn(this.#dice, roll.rollId)) {
 				roll.rollId = incrementId(roll.rollId)
 			}
+			// keep generated dieIds clear of the provided ones, including numeric strings such as '3'
+			const numericDieId = Number(roll.dieId)
+			if (Number.isInteger(numericDieId)) {
+				this.#dieIndex = Math.max(this.#dieIndex, numericDieId + 1)
+			}
 			if (!Object.hasOwn(roll, 'sides')) {
 				throw new Error("Roll notation is missing sides")
 			}
@@ -753,7 +768,7 @@ class DiceBox {
 
 	#parseGroup(groupId: number | string) {
 		const rollGroup = this.#groups[groupId]
-		const rollsArray = Object.values(rollGroup.rolls).map(({ collectionId, id, meshName, ...rest }) => rest)
+		const rollsArray = Object.values(rollGroup.rolls).map(toPublicDie)
 		// dice that are still rolling have no value yet
 		let value = rollsArray.reduce((val, roll) => {
 			const rollVal = roll.value === undefined || isNaN(roll.value) ? 0 : roll.value
@@ -770,7 +785,7 @@ class DiceBox {
 			// rerolls and removals change the quantity
 			group.value = value
 			group.qty = rollsArray.length
-			return { ...group, value, rolls: rollsArray as DiceRollResult[] }
+			return { ...group, value, rolls: rollsArray }
 		})
 	}
 }

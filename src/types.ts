@@ -30,7 +30,8 @@ export interface DiceRoll extends DiePose {
 	/** adds the dice to an existing roll group */
 	groupId?: number
 	rollId?: number | string
-	id?: number
+	/** marks this roll as a reroll of an existing die - only applies to the first die when qty > 1 */
+	dieId?: number | string
 	/** a predefined result, used by showResults */
 	value?: number
 	/** 'single' marks a d100 rolled as one die instead of a d100 + d10 pair */
@@ -59,8 +60,10 @@ export interface RemoveOptions {
 
 export interface DiceRollResult extends DiePose {
 	groupId: number
-	/** rerolled dice get a string id derived from the original, such as '3.1' */
+	/** unique per roll - rerolled dice can get a string id derived from the original, such as '3.1' */
 	rollId: number | string
+	/** identifies the die itself, so it stays the same when the die is rerolled */
+	dieId: number | string
 	sides: number | DieType
 	dieType: DieType
 	theme: string
@@ -151,7 +154,7 @@ export interface DiceBoxPhysicsOptions {
 }
 
 export interface DiceBoxCallbacks {
-	/** walls of the box have string ids such as 'box_bottom', dice have their numeric id */
+	/** walls of the box have string ids such as 'box_bottom', dice have their dieId (-1 if already removed) */
 	onCollision: (body0Id: number | string, body1Id: number | string, force: number) => void
 	onBeforeRoll: (notation: DiceRoll[]) => void
 	onDieComplete: (die: DiceRollResult) => void

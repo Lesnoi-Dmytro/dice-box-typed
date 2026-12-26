@@ -6,6 +6,8 @@ export interface DieData extends DiePose {
 	groupId: number
 	collectionId: number
 	rollId: number | string
+	dieId: number | string
+	/** internal id used by the dice world and the physics worker, never exposed to consumers */
 	id: number
 	theme: string
 	themeColor: string

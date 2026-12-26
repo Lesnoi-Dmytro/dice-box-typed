@@ -1,5 +1,8 @@
 import type { QuaternionLike, Vector3Like } from '../types'
 
+// the d10 of a d100 pair gets the internal id of its d100 plus this offset
+export const D10_ID_OFFSET = 10000
+
 export function lerp(a: number, b: number, alpha: number) {
   return a * (1 - alpha) + b * alpha;
 }
